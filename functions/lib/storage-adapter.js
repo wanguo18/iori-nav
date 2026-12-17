@@ -98,6 +98,8 @@ function createDbAdapter(env) {
 
   const prepare = (sql) => {
     const bind = (...args) => ({
+      sql,
+      args,
       all: () => runSql(sql, args),
       first: async () => {
         const res = await runSql(sql, args);
@@ -107,6 +109,8 @@ function createDbAdapter(env) {
     });
 
     return {
+      sql,
+      args: [],
       bind,
       all: () => runSql(sql, []),
       first: async () => {
@@ -117,8 +121,31 @@ function createDbAdapter(env) {
     };
   };
 
+  const batch = async (statements = []) => {
+    if (!statements.length) return [];
+    const pipelineResults = await executeTursoStatements(env, statements);
+    const outputs = [];
+    for (let i = 0; i < statements.length; i++) {
+      const item = pipelineResults[i];
+      if (!item || item.type === 'error') {
+        throw new Error(item?.error?.message || `Turso batch statement ${i} failed`);
+      }
+      const execResult = item.response?.result || {};
+      outputs.push({
+        results: rowsToObjects(execResult.cols, execResult.rows),
+        success: true,
+        meta: {
+          changes: execResult.affected_row_count ?? 0,
+          last_row_id: execResult.last_insert_rowid ?? null,
+        },
+      });
+    }
+    return outputs;
+  };
+
   return {
     prepare,
+    batch,
     exec: async (sql) => {
       await runSql(sql, []);
       return { count: 1, duration: 0 };
@@ -174,10 +201,6 @@ function createKvAdapter(db) {
   };
 }
 
-/**
- * 返回适配后的运行环境对象：
- * 若已存在原生 env.NAV_DB / env.NAV_AUTH 则保留，否则自动用 Turso 补齐。
- */
 export function resolveRuntimeEnv(env = {}) {
   const hasNativeDb = Boolean(env?.NAV_DB && typeof env.NAV_DB.prepare === 'function');
   const hasNativeKv = Boolean(env?.NAV_AUTH && typeof env.NAV_AUTH.get === 'function');
