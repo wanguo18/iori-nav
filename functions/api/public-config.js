@@ -2,6 +2,7 @@
 import { jsonResponse } from '../_middleware';
 import { getSettingsKeys, parseSettings } from '../lib/settings-parser';
 import { getTurnstileConfig } from '../lib/turnstile';
+import { resolveRuntimeEnv } from '../lib/storage-adapter';
 
 /**
  * @summary Get public configuration settings
@@ -9,21 +10,23 @@ import { getTurnstileConfig } from '../lib/turnstile';
  * @returns {Response} JSON response with public settings
  */
 export async function onRequestGet({ env }) {
-  const submissionEnabled = String(env.ENABLE_PUBLIC_SUBMISSION) === 'true';
-  const turnstileConfig = getTurnstileConfig(env);
+  const runtimeEnv = resolveRuntimeEnv(env);
+  const submissionEnabled = String(runtimeEnv.ENABLE_PUBLIC_SUBMISSION) === 'true';
+  const turnstileConfig = getTurnstileConfig(runtimeEnv);
 
-  const aiRequestDelay = parseInt(env.AI_REQUEST_DELAY, 10);
+  const aiRequestDelay = parseInt(runtimeEnv.AI_REQUEST_DELAY, 10);
   const validAiRequestDelay = !isNaN(aiRequestDelay) && aiRequestDelay > 0 ? aiRequestDelay : 1500;
 
-  // 复用 settings-parser 模块获取布局设置
   let layoutSettings = {};
   try {
     const keys = getSettingsKeys();
     const placeholders = keys.map(() => '?').join(',');
-    const { results } = await env.NAV_DB.prepare(`SELECT key, value FROM settings WHERE key IN (${placeholders})`).bind(...keys).all();
+    const { results } = await runtimeEnv.NAV_DB
+      .prepare(`SELECT key, value FROM settings WHERE key IN (${placeholders})`)
+      .bind(...keys)
+      .all();
     layoutSettings = parseSettings(results);
   } catch (e) {
-    // 表不存在时使用默认值
     layoutSettings = parseSettings([]);
   }
 
