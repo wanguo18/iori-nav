@@ -1,0 +1,5 @@
+{
+  "name": "iori-nav",
+  "buildCommand": "npm run build:css",
+  "outputDirectory": "public"
+}
