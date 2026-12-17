@@ -9,12 +9,25 @@ import { renderSiteCards, renderEmptyState } from './lib/card-renderer';
 import { buildCardHydrationState } from './lib/card-model';
 import { ensureSchemaReady } from './lib/schema-migration';
 import { resolveWallpaperUrl } from './lib/wallpaper-defaults';
+import { resolveRuntimeEnv } from './lib/storage-adapter';
 
-// 模板内容在 Worker 运行时实例生命周期内不变（部署会替换实例），缓存避免每次 MISS 重复 ASSETS.fetch
+// 模板内容在 Worker 运行时实例生命周期内不变（部署会替换实例），缓存避免每次 MISS 重复读取模板
 let cachedTemplateHtml = null;
 async function getTemplateHtml(env, requestUrl) {
   if (cachedTemplateHtml !== null) return cachedTemplateHtml;
-  const res = await env.ASSETS.fetch(new URL('/index.html', requestUrl));
+  const targetUrl = new URL('/index.html', requestUrl);
+  if (env?.ASSETS && typeof env.ASSETS.fetch === 'function') {
+    try {
+      const assetRes = await env.ASSETS.fetch(targetUrl);
+      if (assetRes && assetRes.ok) {
+        cachedTemplateHtml = await assetRes.text();
+        return cachedTemplateHtml;
+      }
+    } catch {
+      // 回退到标准 fetch
+    }
+  }
+  const res = await fetch(targetUrl.toString());
   cachedTemplateHtml = await res.text();
   return cachedTemplateHtml;
 }
@@ -44,7 +57,8 @@ function normalizeCssPixelValue(value, fallback) {
 }
 
 export async function onRequest(context) {
-  const { request, env } = context;
+  const { request } = context;
+  const env = resolveRuntimeEnv(context.env);
 
   const isAuthenticated = await isAdminAuthenticated(request, env);
   const includePrivate = isAuthenticated ? 1 : 0;
@@ -54,8 +68,6 @@ export async function onRequest(context) {
   const isHomePage = url.pathname === '/' && !url.search;
   const cacheScope = isAuthenticated ? 'private' : 'public';
   const cookies = request.headers.get('Cookie') || '';
-  // 旧版本用这两个 cookie 让前端触发一次缓存刷新，现在没有任何写入路径了；
-  // 保留读取分支只为清掉老浏览器里残留的值，可以随下次大版本一起移除。
   const hasLegacyStaleCookie = cookies.includes('iori_cache_stale=1');
   const hasPublicStaleCookie = hasLegacyStaleCookie || cookies.includes('iori_cache_public_stale=1');
   const hasPrivateStaleCookie = hasLegacyStaleCookie || cookies.includes('iori_cache_private_stale=1');
@@ -76,8 +88,6 @@ export async function onRequest(context) {
       shouldClearCookie = true;
     }
 
-    // generation 来自 D1，必须在 schema 就绪后读取；KV 只保存按版本隔离的 HTML。
-    // 不把 generation 放进 KV，否则冷缓存的负缓存会阻止立即读回新 token。
     let cachedHtml = null;
     try {
       [cacheDirtyValue, cacheGeneration] = await Promise.all([
@@ -88,7 +98,6 @@ export async function onRequest(context) {
         cachedHtml = await env.NAV_AUTH.get(getHomeCacheKey(cacheScope, cacheGeneration));
       }
     } catch (e) {
-      // 任一读失败都走 MISS 且跳过回填，避免把未知版本或未知 dirty 状态当作 HIT。
       console.warn('Failed to read home cache:', e);
       cachedHtml = null;
       cacheDirtyValue = null;
@@ -122,11 +131,9 @@ export async function onRequest(context) {
 
   const settingsKeys = getSettingsKeys();
   const settingsPlaceholders = settingsKeys.map(() => '?').join(',');
-  // sort_order 仅用于 ORDER BY，不参与 SELECT（SQLite 允许）；前端不使用该字段
   const sitesQuery = `SELECT id, name, url, logo, desc, catelog_id, catelog_name
                       FROM sites WHERE (is_private = 0 OR ? = 1) ORDER BY sort_order ASC, create_time DESC`;
 
-  // 设置随首页 HTML 一起缓存；查询失败交给中间件，避免缓存不完整页面。
   const [categoriesResult, settingsResult, sitesResult, templateHtml] = await Promise.all([
     env.NAV_DB.prepare(categoryQuery).all(),
     env.NAV_DB.prepare(`SELECT key, value FROM settings WHERE key IN (${settingsPlaceholders})`).bind(...settingsKeys).all(),
@@ -182,8 +189,6 @@ export async function onRequest(context) {
   const requestedCatalogValue = (url.searchParams.get('catalog') || '').trim();
   let requestedCatalogId = resolveCatalogId(requestedCatalogValue);
 
-  // 共享首页缓存仅基于稳定的默认分类渲染，避免用户的 iori_last_category
-  // 影响公共 KV HTML。记住上次分类的恢复逻辑仅在前端执行。
   if (!requestedCatalogValue) {
     const defaultCat = (S.home_default_category || '').trim();
     requestedCatalogId = resolveCatalogId(defaultCat, { allowName: true });
@@ -204,7 +209,6 @@ export async function onRequest(context) {
     : allSites;
 
   // === 7. 壁纸处理 ===
-  // 自定义壁纸优先；留空时使用当前桌面卡片风格的默认壁纸
   const resolvedWallpaperUrl = resolveWallpaperUrl(S.layout_custom_wallpaper, S.layout_card_style);
   const isCustomWallpaper = Boolean(resolvedWallpaperUrl);
   const themeClass = isCustomWallpaper ? 'custom-wallpaper' : '';
@@ -277,19 +281,14 @@ export async function onRequest(context) {
   const safeSiteDesc = escapeHTML(siteDescription);
   const horizontalTitleHtml = S.layout_hide_title ? '' : `<h1 class="text-3xl md:text-4xl font-bold tracking-tight mb-3 ${titleColorClass}" ${titleStyle}>${safeSiteName}</h1>`;
   const horizontalSubtitleHtml = S.layout_hide_subtitle ? '' : `<p class="${subTextColorClass} opacity-90 text-sm md:text-base" ${subtitleStyle}>${safeSiteDesc}</p>`;
-  // S.home_category_position 已由 parseSettings 归一化过（含 above_description → top 的遗留映射，
-  // 以及缺失值按 layout_menu_layout 回填），这里直接使用，不再维护第二份同样的规则。
   const categoryPosition = S.home_category_position;
   const isHorizontalCategoryLayout = categoryPosition !== 'left';
   const categoryFlow = S.home_category_flow === 'multi_line' ? 'multi_line' : 'single_line';
-  // 分类行宽度 max-w-5xl（64rem），按钮 min-width: 4em+2rem，单行约 8 个
   const horizontalCategoryNavShellClass = categoryPosition === 'top'
     ? 'horizontal-category-nav-shell is-top relative mx-auto'
     : 'horizontal-category-nav-shell relative mx-auto';
   const horizontalCategoryNavJustifyClass = categoryFlow === 'multi_line' ? 'justify-start' : 'justify-center';
-  // 单行：nowrap + 宽度折叠（与预览一致）；多行：wrap 且无 more
   const horizontalCategoryNavWrapClass = categoryFlow === 'multi_line' ? 'flex-wrap' : 'flex-nowrap';
-  // 单行也用 overflow-visible：overflow-hidden 会裁切多级下拉与「更多」弹出层
   const horizontalCategoryNavOverflowClass = 'overflow-visible';
   const horizontalCategoryNavFlowClass = categoryFlow === 'multi_line' ? 'is-multi-line' : 'is-single-line';
   const horizontalMoreHtml = categoryFlow === 'multi_line' ? '' : `
@@ -307,7 +306,6 @@ export async function onRequest(context) {
         </div>
       </div>`;
 
-  // 仅分类行随 550px 断点显隐，搜索框始终只有一份，旋转屏幕时保留输入和选中的引擎。
   const headerContent = `
     <div class="${isHorizontalCategoryLayout ? 'home-horizontal-header max-w-5xl' : 'max-w-4xl py-8'} mx-auto text-center relative z-10 ${themeClass}">
       ${categoryPosition === 'top' ? `<div class="hidden min-[550px]:block"><div class="category-nav-top-wrap">${horizontalCategoryNavHtml}</div></div>` : ''}
@@ -359,15 +357,12 @@ export async function onRequest(context) {
   // === 16. 模板注入 ===
   let html = templateHtml;
 
-  // --- 收集所有 </head> 注入内容（合并为一次替换） ---
   let headInjections = '';
 
-  // 注入隐藏图标的 CSS
   if (S.home_hide_admin) {
     headInjections += '<style>a[href^="/admin"] { display: none !important; }</style>';
   }
 
-  // 背景层 HTML
   const safeWallpaperUrl = sanitizeUrl(resolvedWallpaperUrl);
   const defaultBgColor = '#fdf8f3';
   let bgLayerHtml = '';
@@ -379,12 +374,10 @@ export async function onRequest(context) {
     bgLayerHtml = `<div id="fixed-background" style="position: fixed; top: 0; left: 0; width: 100%; height: 100%; z-index: -9999; pointer-events: none; background-color: ${defaultBgColor};"></div>`;
   }
 
-  // 壁纸预加载
   if (safeWallpaperUrl) {
     headInjections += `<link rel="preload" as="image" href="${safeWallpaperUrl}">\n`;
   }
 
-  // 全局滚动样式
   headInjections += `<style>
     html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; }
     #app-scroll { width: 100%; height: 100%; overflow-y: auto; overflow-x: hidden; -webkit-overflow-scrolling: touch; }
@@ -393,7 +386,6 @@ export async function onRequest(context) {
     @supports (-webkit-touch-callout: none) { #fixed-background { height: -webkit-fill-available; } }
   </style>`;
 
-  // CSS 变量
   const cardRadius = normalizeCssPixelValue(S.layout_card_border_radius, 12);
   const mobileCardRadius = normalizeCssPixelValue(S.mobile_layout_card_border_radius, cardRadius);
   const frostedBlur = normalizeCssPixelValue(S.layout_frosted_glass_intensity, 15);
@@ -402,7 +394,6 @@ export async function onRequest(context) {
   const backgroundCss = (value) => `--card-background-opacity: ${1 - Number(value) / 100}; --card-background-filter: ${Number(value) > 0 && Number(value) < 100 ? 'blur(15px)' : 'none'};`;
   headInjections += `<style>:root { ${backgroundCss(S.layout_background_transparency)} }@media (max-width: 767px) { :root { ${backgroundCss(S.mobile_layout_background_transparency)} } }</style>`;
 
-  // 自定义字体
   const usedFonts = new Set();
   if (!S.layout_hide_title && S.home_title_font) usedFonts.add(S.home_title_font);
   if (!S.layout_hide_subtitle && S.home_subtitle_font) usedFonts.add(S.home_subtitle_font);
@@ -423,7 +414,6 @@ export async function onRequest(context) {
   });
   const safeCustomFontUrl = sanitizeUrl(S.home_custom_font_url);
   if (safeCustomFontUrl) fontLinksHtml += `<link rel="stylesheet" href="${safeCustomFontUrl}">`;
-  // 字体域名预连接（减少 DNS + TLS 延迟）
   if (needsFontPreconnect) headInjections += `<link rel="preconnect" href="https://fonts.loli.net" crossorigin>`;
   if (safeCustomFontUrl) {
     try {
@@ -431,25 +421,23 @@ export async function onRequest(context) {
       if (customFontOrigin !== 'https://fonts.loli.net') {
         headInjections += `<link rel="preconnect" href="${escapeHTML(customFontOrigin)}" crossorigin>`;
       }
-    } catch { /* sanitizeUrl 已校验，这里不会触达 */ }
+    } catch { /* 静默跳过 */ }
   }
-  // Logo 图标服务域名预连接（首屏 logo 多数来自 ICON_API 域，提前握手减少 LCP）
   if (env.ICON_API) {
     try {
       const iconOrigin = new URL(env.ICON_API).origin;
       headInjections += `<link rel="preconnect" href="${escapeHTML(iconOrigin)}" crossorigin>`;
-    } catch { /* ICON_API 格式异常时静默跳过 */ }
+    } catch { /* 静默跳过 */ }
   }
   if (fontLinksHtml) headInjections += fontLinksHtml;
 
-  // 卡片自定义字体 CSS
   let customCardCss = '';
   const desktopCardTitleStyle = getStyleStr(S.card_title_size, S.card_title_color, S.card_title_font).replace('style="', '').replace('"', '');
   const mobileCardTitleStyle = getStyleStr(S.mobile_card_title_size, S.mobile_card_title_color, S.mobile_card_title_font).replace('style="', '').replace('"', '');
   const desktopCardTitleColor = sanitizeStyleColor(S.card_title_color);
   const mobileCardTitleColor = sanitizeStyleColor(S.mobile_card_title_color);
   const desktopCardDescStyle = getStyleStr(S.card_desc_size, S.card_desc_color, S.card_desc_font).replace('style="', '').replace('"', '');
-  const mobileCardDescStyle = getStyleStr(S.mobile_card_desc_size, S.mobile_card_desc_color, S.mobile_card_desc_font).replace('style="', '').replace('"', '');
+  const mobileCardDescStyle = getStyleStr(S.card_desc_size, S.mobile_card_desc_color, S.mobile_card_desc_font).replace('style="', '').replace('"', '');
   if (desktopCardTitleStyle || mobileCardTitleStyle) {
     if (desktopCardTitleStyle) customCardCss += `@media (min-width: 768px) { .site-title, .site-card.style-3 .site-title { ${desktopCardTitleStyle} } }`;
     if (mobileCardTitleStyle) customCardCss += `@media (max-width: 767px) { .site-title, .site-card.style-3 .site-title { ${mobileCardTitleStyle} } }`;
@@ -462,10 +450,8 @@ export async function onRequest(context) {
   }
   if (customCardCss) headInjections += `<style>${customCardCss}</style>`;
 
-  // 全局站点卡片视图模型与布局配置：直接序列化后注入到 main.js 之前
   const cardHydrationState = buildCardHydrationState(allSites, S);
   const safeSitesJson = JSON.stringify(cardHydrationState.cards).replace(/</g, '\\u003c');
-  // 只注入设备维度的 configs；重复的 config 字段已移除。
   const safeCardConfigsJson = JSON.stringify(cardHydrationState.configs).replace(/</g, '\\u003c');
   const safeLayoutConfigJson = JSON.stringify({
     hideDesc: S.layout_hide_desc,
@@ -475,14 +461,11 @@ export async function onRequest(context) {
     cardStyle: S.layout_card_style,
     cardAnimation: S.layout_card_animation,
     rememberLastCategory: S.home_remember_last_category,
-    // 当前 SSR 已渲染的分类（用于前端 Auto-restore 判断是否可跳过重绘）
     ssrCatalogId: catalogExists ? requestedCatalogId : 'all',
   }).replace(/</g, '\\u003c');
 
-  // --- 一次性替换 </head> ---
   html = html.replace('</head>', headInjections + '</head>');
 
-  // 替换 body 标签 + 滚动容器
   const pageStyleClasses = [
     S.layout_card_style === 'style3' ? 'desktop-page-style3' : '',
     S.mobile_layout_card_style === 'style3' ? 'mobile-page-style3' : '',
@@ -495,9 +478,6 @@ export async function onRequest(context) {
   );
   html = html.replace('</body>', '</div></body>');
 
-  // 将 IORI_SITES / IORI_LAYOUT_CONFIG 数据注入到 main.js 之前，使其在 body 底部而非 <head>，加快 FCP
-  // - 字面量匹配：避免未来模板给 <script> 加 defer/type 等属性时正则静默失配
-  // - 函数形式 replacement：规避用户数据中可能含 $&、$1 等被当作 back-reference
   const mainJsMarker = '<script src="/js/main.js';
   if (!html.includes(mainJsMarker)) {
     console.error('Card hydration injection skipped: main.js marker not found in template');
@@ -508,7 +488,6 @@ export async function onRequest(context) {
     );
   }
 
-  // 替换所有模板占位符（单次正则匹配 + 映射表）
   const canonicalUrl = `${url.origin}/`;
   const ogImageUrl = `${url.origin}/favicon.svg`;
   const replacements = {
@@ -546,7 +525,6 @@ export async function onRequest(context) {
   html = html.replace(/\{\{(\w+)\}\}/g, (_, key) => replacements[key] ?? '');
   html = html.replace('grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6', gridClass);
 
-  // 压缩标签间空白，减小 HTML 体积（项目无 <pre>/<textarea>，安全）
   html = html.replace(/>\s+</g, '><');
 
   // === 17. 返回响应 ===
@@ -568,7 +546,6 @@ export async function onRequest(context) {
       try {
         const wrote = await writeHomeCacheIfUnchanged(env, cacheScope, html, cacheGeneration);
         if (wrote && cacheDirty) {
-          // 条件清除：渲染期间若有新写入刷新了标记，保留它让下一次请求重新渲染。
           await clearHomeCacheDirtyIfValue(env, cacheScope, cacheDirtyValue);
         }
       } catch (e) {
